@@ -1,0 +1,11 @@
+# macOS
+.DS_Store
+
+# C build artifacts
+*.o
+*.out
+*.exe
+*.so
+*.a
+main
+myfs
