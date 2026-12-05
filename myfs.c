@@ -351,7 +351,53 @@ int myFSxMount (Disk *d, int x) {
 int myFSOpen (Disk *d, const char *path) {
 	return -1;
 }
-	
+
+static int validateFileFD (int fd) {
+	if (!mountedDisk || sb.blockSize == 0) return -1;
+	if (fd < 1 || fd > MAX_FDS) return -1;
+	FileDescriptor *entry = &fds[fd - 1];
+	if (!entry->inUse || entry->disk != mountedDisk) return -1;
+	if (entry->type != FILETYPE_REGULAR) return -1;
+	return fd - 1;
+}
+
+static Inode *loadFDInode (FileDescriptor *entry, int *owned) {
+	if (entry->inode != NULL) {
+		unsigned int inum = entry->inumber ? entry->inumber : inodeGetNumber (entry->inode);
+		Inode *fresh = inodeLoad (inum, entry->disk);
+		if (fresh != NULL) {
+			free (entry->inode);
+			entry->inode = fresh;
+		}
+		*owned = 0;
+		return entry->inode;
+	}
+	*owned = 1;
+	return inodeLoad (entry->inumber, entry->disk);
+}
+
+static unsigned int getBlockAddrSafe (Inode *inode, Disk *d, unsigned int blockIdx) {
+	unsigned int directBlocks = inodeNumBlockAddresses ();
+	if (blockIdx < directBlocks) {
+		return inodeGetBlockAddr (inode, blockIdx);
+	}
+
+	unsigned int inodeInts = DISK_SECTORDATASIZE / (inodeNumInodesPerSector () * sizeof (unsigned int));
+	unsigned int extBlocks = inodeInts - 2;
+	unsigned int extNum = 1 + (blockIdx - directBlocks) / extBlocks;
+
+	unsigned int nextNum = inodeGetNextNumber (inode);
+	for (unsigned int h = 1; h < extNum && nextNum != 0; h++) {
+		Inode *ext = inodeLoad (nextNum, d);
+		if (!ext) return 0;
+		nextNum = inodeGetNextNumber (ext);
+		free (ext);
+	}
+	if (nextNum == 0) return 0;
+
+	return inodeGetBlockAddr (inode, blockIdx);
+}
+
 //Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
 //existente. Os dados devem ser lidos a partir da posicao atual do cursor
 //e copiados para buf. Terao tamanho maximo de nbytes. Ao fim, o cursor
@@ -359,7 +405,55 @@ int myFSOpen (Disk *d, const char *path) {
 //do próximo byte apos o ultimo lido. Retorna o numero de bytes
 //efetivamente lidos em caso de sucesso ou -1, caso contrario.
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
-	return -1;
+	int idx = validateFileFD (fd);
+	if (idx < 0 || !buf) return -1;
+
+	FileDescriptor *entry = &fds[idx];
+	int owned = 0;
+	Inode *inode = loadFDInode (entry, &owned);
+	if (!inode) return -1;
+
+	unsigned int fileSize = inodeGetFileSize (inode);
+	if (nbytes == 0 || entry->cursor >= fileSize) {
+		if (owned) free (inode);
+		return 0;
+	}
+
+	unsigned int remaining = fileSize - entry->cursor;
+	unsigned int toRead = nbytes < remaining ? nbytes : remaining;
+
+	unsigned char *blockBuf = malloc (sb.blockSize);
+	if (!blockBuf) {
+		if (owned) free (inode);
+		return -1;
+	}
+
+	unsigned int totalRead = 0;
+	int failed = 0;
+
+	while (totalRead < toRead) {
+		unsigned int blockIdx = entry->cursor / sb.blockSize;
+		unsigned int blockOffset = entry->cursor % sb.blockSize;
+		unsigned int spaceInBlock = sb.blockSize - blockOffset;
+		unsigned int left = toRead - totalRead;
+		unsigned int chunk = left < spaceInBlock ? left : spaceInBlock;
+
+		unsigned int blockAddr = getBlockAddrSafe (inode, entry->disk, blockIdx);
+		if (blockAddr == 0 || readBlock (blockAddr, blockBuf) < 0) {
+			failed = 1;
+			break;
+		}
+
+		memcpy (buf + totalRead, blockBuf + blockOffset, chunk);
+		totalRead += chunk;
+		entry->cursor += chunk;
+	}
+
+	free (blockBuf);
+	if (owned) free (inode);
+
+	if (failed && totalRead == 0) return -1;
+	return (int) totalRead;
 }
 
 //Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
@@ -369,7 +463,83 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 //proximo byte apos o ultimo escrito. Retorna o numero de bytes
 //efetivamente escritos em caso de sucesso ou -1, caso contrario
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
-	return -1;
+	int idx = validateFileFD (fd);
+	if (idx < 0 || !buf) return -1;
+
+	if (nbytes == 0) return 0;
+
+	FileDescriptor *entry = &fds[idx];
+	int owned = 0;
+	Inode *inode = loadFDInode (entry, &owned);
+	if (!inode) return -1;
+
+	unsigned char *blockBuf = malloc (sb.blockSize);
+	if (!blockBuf) {
+		if (owned) free (inode);
+		return -1;
+	}
+
+	unsigned int fileSize = inodeGetFileSize (inode);
+	unsigned int totalWritten = 0;
+	int failed = 0;
+
+	while (totalWritten < nbytes) {
+		unsigned int blockIdx = entry->cursor / sb.blockSize;
+		unsigned int blockOffset = entry->cursor % sb.blockSize;
+		unsigned int spaceInBlock = sb.blockSize - blockOffset;
+		unsigned int left = nbytes - totalWritten;
+		unsigned int chunk = left < spaceInBlock ? left : spaceInBlock;
+
+		unsigned int blockAddr = getBlockAddrSafe (inode, entry->disk, blockIdx);
+		int isNewBlock = 0;
+
+		if (blockAddr == 0) {
+			blockAddr = allocBlock ();
+			if (blockAddr == 0) {
+				failed = 1;
+				break;
+			}
+			if (inodeAddBlock (inode, blockAddr) < 0) {
+				freeBlock (blockAddr);
+				failed = 1;
+				break;
+			}
+			isNewBlock = 1;
+		}
+
+		if (blockOffset != 0 || chunk < sb.blockSize) {
+			if (isNewBlock) {
+				memset (blockBuf, 0, sb.blockSize);
+			} else if (readBlock (blockAddr, blockBuf) < 0) {
+				failed = 1;
+				break;
+			}
+		}
+
+		memcpy (blockBuf + blockOffset, buf + totalWritten, chunk);
+
+		if (writeBlock (blockAddr, blockBuf) < 0) {
+			failed = 1;
+			break;
+		}
+
+		totalWritten += chunk;
+		entry->cursor += chunk;
+	}
+
+	int saveErr = 0;
+	if (entry->cursor > fileSize) {
+		inodeSetFileSize (inode, entry->cursor);
+		if (inodeSave (inode) < 0) {
+			saveErr = 1;
+		}
+	}
+
+	free (blockBuf);
+	if (owned) free (inode);
+
+	if (saveErr || (failed && totalWritten == 0)) return -1;
+	return (int) totalWritten;
 }
 
 //Funcao para fechar um arquivo, a partir de um descritor de arquivo
