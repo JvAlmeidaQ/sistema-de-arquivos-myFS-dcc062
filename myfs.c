@@ -291,6 +291,16 @@ int myFSFormat(Disk *d, unsigned int blockSize)
 		if (zeroSector(d, inodeAreaBeginSector() + a) < 0)
 			return -1;
 
+	// Inicializa os i-nodes 2..numInodes no disco para que inodeFindFreeInode
+	// (usado por inodeAddBlock ao criar extensoes > 8 blocos) leia number != 0.
+	for (unsigned int n = MYFS_ROOT_INODE + 1; n <= s.numInodes; n++)
+	{
+		Inode *empty = inodeCreate(n, d);
+		if (!empty)
+			return -1;
+		free(empty);
+	}
+
 	// bitmap todo livre, exceto o bloco 0 (diretorio raiz)
 	for (unsigned int a = 0; a < bitmapSectors; a++)
 	{
@@ -402,6 +412,8 @@ int myFSxMount(Disk *d, int x)
 #define DIR_ENTRY_SIZE (sizeof (unsigned int) + DIR_ENTRY_NAME_SIZE)
 
 static unsigned int getBlockAddrSafe (Inode *inode, Disk *d, unsigned int blockIdx);
+static int dirReadEntry (Inode *root, Disk *d, unsigned int offset, unsigned int *inum, char *filename);
+static int dirWriteEntry (Inode *root, Disk *d, unsigned int offset, unsigned int inumber, const char *filename);
 
 //Extrai e valida o nome do arquivo em path (apenas diretorio raiz).
 //Retorna 0 em sucesso ou -1 se invalido.
@@ -417,91 +429,54 @@ static int extractRootFilename (const char *path, char *outName) {
 	return 0;
 }
 
-//Procura um arquivo pelo nome no diretorio raiz.
+//Procura um arquivo pelo nome no diretorio raiz (formato continuo de 260B).
 //Retorna o numero do i-node se encontrado, ou 0 caso contrario.
 static unsigned int findInRootDir (Inode *root, Disk *d, const char *name) {
 	unsigned int rootSize = inodeGetFileSize (root);
-	unsigned int numEntries = rootSize / DIR_ENTRY_SIZE;
-	unsigned int entriesPerBlock = sb.blockSize / DIR_ENTRY_SIZE;
-	if (entriesPerBlock == 0 || numEntries == 0) return 0;
-
-	unsigned char *blockBuf = malloc (sb.blockSize);
-	if (!blockBuf) return 0;
-
-	unsigned int loadedBlockIdx = (unsigned int) -1;
-	unsigned int foundInum = 0;
-
-	for (unsigned int i = 0; i < numEntries; i++) {
-		unsigned int blockIdx = i / entriesPerBlock;
-		unsigned int offset = (i % entriesPerBlock) * DIR_ENTRY_SIZE;
-
-		if (blockIdx != loadedBlockIdx) {
-			unsigned int addr = getBlockAddrSafe (root, d, blockIdx);
-			if (addr == 0 || readBlock (addr, blockBuf) < 0) break;
-			loadedBlockIdx = blockIdx;
-		}
-
-		unsigned int inum = 0;
-		char2ul (blockBuf + offset, &inum);
-		if (inum != 0) {
-			const char *entryName = (const char *) (blockBuf + offset + sizeof (unsigned int));
-			if (strncmp (entryName, name, DIR_ENTRY_NAME_SIZE) == 0) {
-				foundInum = inum;
-				break;
-			}
-		}
+	for (unsigned int offset = 0; offset + DIR_ENTRY_SIZE <= rootSize;
+	     offset += DIR_ENTRY_SIZE) {
+		unsigned int entryInum = 0;
+		char entryName[DIR_ENTRY_NAME_SIZE];
+		if (dirReadEntry (root, d, offset, &entryInum, entryName) < 0)
+			break;
+		if (entryInum != 0 && strcmp (entryName, name) == 0)
+			return entryInum;
 	}
-
-	free (blockBuf);
-	return foundInum;
+	return 0;
 }
 
-//Adiciona uma entrada (name -> inum) ao fim do diretorio raiz.
+//Adiciona uma entrada (name -> inum) no diretorio raiz, reaproveitando o
+//primeiro buraco (inumber == 0) ou anexando ao fim, rejeitando duplicatas.
 //Retorna 0 em sucesso ou -1 caso contrario.
 static int addToRootDir (Inode *root, Disk *d, const char *name, unsigned int inum) {
-	unsigned int rootSize = inodeGetFileSize (root);
-	unsigned int numEntries = rootSize / DIR_ENTRY_SIZE;
-	unsigned int entriesPerBlock = sb.blockSize / DIR_ENTRY_SIZE;
-	if (entriesPerBlock == 0) return -1;
+	unsigned int fileSize = inodeGetFileSize (root);
+	unsigned int targetOffset = fileSize;
+	int foundFree = 0;
 
-	unsigned int blockIdx = numEntries / entriesPerBlock;
-	unsigned int offset = (numEntries % entriesPerBlock) * DIR_ENTRY_SIZE;
-
-	unsigned char *blockBuf = malloc (sb.blockSize);
-	if (!blockBuf) return -1;
-
-	unsigned int blockAddr = getBlockAddrSafe (root, d, blockIdx);
-	if (blockAddr == 0) {
-		blockAddr = allocBlock ();
-		if (blockAddr == 0) {
-			free (blockBuf);
+	for (unsigned int offset = 0; offset + DIR_ENTRY_SIZE <= fileSize;
+	     offset += DIR_ENTRY_SIZE) {
+		unsigned int foundInum = 0;
+		char foundName[DIR_ENTRY_NAME_SIZE];
+		if (dirReadEntry (root, d, offset, &foundInum, foundName) < 0)
 			return -1;
-		}
-		if (inodeAddBlock (root, blockAddr) < 0) {
-			freeBlock (blockAddr);
-			free (blockBuf);
-			return -1;
-		}
-		memset (blockBuf, 0, sb.blockSize);
-	} else {
-		if (readBlock (blockAddr, blockBuf) < 0) {
-			free (blockBuf);
+		if (foundInum == 0) {
+			if (!foundFree) {
+				foundFree = 1;
+				targetOffset = offset;
+			}
+		} else if (strcmp (foundName, name) == 0) {
 			return -1;
 		}
 	}
 
-	ul2char (inum, blockBuf + offset);
-	memset (blockBuf + offset + sizeof (unsigned int), 0, DIR_ENTRY_NAME_SIZE);
-	strncpy ((char *) (blockBuf + offset + sizeof (unsigned int)), name, MAX_FILENAME_LENGTH);
-
-	if (writeBlock (blockAddr, blockBuf) < 0) {
-		free (blockBuf);
+	if (dirWriteEntry (root, d, targetOffset, inum, name) < 0)
 		return -1;
-	}
-	free (blockBuf);
 
-	inodeSetFileSize (root, (numEntries + 1) * DIR_ENTRY_SIZE);
-	if (inodeSave (root) < 0) return -1;
+	if (!foundFree) {
+		inodeSetFileSize (root, fileSize + DIR_ENTRY_SIZE);
+		if (inodeSave (root) < 0)
+			return -1;
+	}
 	return 0;
 }
 
@@ -1072,55 +1047,11 @@ int myFSLink(int fd, const char *filename, unsigned int inumber)
 		return -1;
 	}
 
-	unsigned int fileSize = inodeGetFileSize(root);
-	unsigned int targetOffset = fileSize;
-	int foundFree = 0;
-
-	for (unsigned int offset = 0; offset + DIR_ENTRY_SIZE <= fileSize;
-		 offset += DIR_ENTRY_SIZE)
-	{
-		unsigned int foundInum = 0;
-		char foundName[DIR_ENTRY_NAME_SIZE];
-
-		if (dirReadEntry(root, d, offset, &foundInum, foundName) < 0)
-		{
-			free(target);
-			free(root);
-			return -1;
-		}
-
-		if (foundInum == 0)
-		{
-			if (!foundFree)
-			{
-				foundFree = 1;
-				targetOffset = offset;
-			}
-		}
-		else if (strcmp(foundName, filename) == 0)
-		{
-			free(target);
-			free(root);
-			return -1;
-		}
-	}
-
-	if (dirWriteEntry(root, d, targetOffset, inumber, filename) < 0)
+	if (addToRootDir(root, d, filename, inumber) < 0)
 	{
 		free(target);
 		free(root);
 		return -1;
-	}
-
-	if (!foundFree)
-	{
-		inodeSetFileSize(root, fileSize + DIR_ENTRY_SIZE);
-		if (inodeSave(root) < 0)
-		{
-			free(target);
-			free(root);
-			return -1;
-		}
 	}
 
 	inodeSetRefCount(target, inodeGetRefCount(target) + 1);
