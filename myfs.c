@@ -1,7 +1,10 @@
 /*
  *  myfs.c - Implementacao do sistema de arquivos MyFS
  *
- *  Autores: SUPER_PROGRAMADORES_C
+ *  Autores: Gustavo Bersan Moreira Campos
+ *           Murilo
+ *           Theo
+ *           Almeida
  *  Projeto: Trabalho Pratico II - Sistemas Operacionais
  *  Organizacao: Universidade Federal de Juiz de Fora
  *  Departamento: Dep. Ciencia da Computacao
@@ -17,13 +20,16 @@
 #include "util.h"
 
 /*
-bloco : 2 setores (bloco 1024 bytes, setor 512 bytes)
+EXEMPLO de layout: disco de 64 cilindros (4096 setores) formatado com
+blocos de 1024 bytes (2 setores de 512 bytes). Os numeros de setor mudam
+com o tamanho do disco e do bloco; o codigo usa sempre os valores do
+superbloco (sb).
 
-setor 0       : indice do caderno (SUPERBLOCO)
-setor 1       : em branco (reservada)
-setors 2-65   : fichas dos arquivos (I-NODES)
-setor 66      : lista de blocos livres/ocupadas (BITMAP)
-setors 67+    : conteudo dos arquivos (DADOS)
+setor 0        : indice do caderno (SUPERBLOCO)
+setor 1        : em branco (reservado)
+setores 2-65   : fichas dos arquivos (I-NODES)
+setor 66       : lista de blocos livres/ocupados (BITMAP)
+setores 67+    : conteudo dos arquivos (DADOS)
 */
 
 // Declaracoes globais
@@ -127,10 +133,11 @@ int myFSIsIdle(Disk *d)
 	return 1;		  // nada aberto: ocioso
 }
 
-// Funcao para formatacao de um disco com o novo sistema de arquivos
-// com tamanho de blocos igual a blockSize. Retorna o numero total de
-// blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
-// retorna -1.
+/* ---------------------------------------------------------------------
+ *  FERRAMENTAS DE BLOCOS E I-NODES
+ *  Endereco de bloco = numero do seu primeiro setor (sempre > 0).
+ *  Indice de bloco   = posicao do bloco no bitmap (0..numDataBlocks-1).
+ * --------------------------------------------------------------------- */
 
 #define MYFS_ROOT_INODE 1							   // I-node reservado ao diretorio raiz
 #define MYFS_BLOCKS_PER_INODE 4						   // Proporcao: 1 i-node para cada 4 blocos
@@ -232,6 +239,10 @@ static unsigned int findFreeInode(void)
 	return 0;
 }
 
+// Funcao para formatacao de um disco com o novo sistema de arquivos
+// com tamanho de blocos igual a blockSize. Retorna o numero total de
+// blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
+// retorna -1.
 int myFSFormat(Disk *d, unsigned int blockSize)
 {
 	SuperBlock s;
@@ -407,156 +418,188 @@ int myFSxMount(Disk *d, int x)
 	return 0; // x diferente de 0 e 1
 }
 
-//Tamanho de uma entrada no diretorio raiz: inumber (4 bytes) + nome (256 bytes)
+// Tamanho de uma entrada no diretorio raiz: inumber (4 bytes) + nome (256 bytes)
 #define DIR_ENTRY_NAME_SIZE (MAX_FILENAME_LENGTH + 1)
-#define DIR_ENTRY_SIZE (sizeof (unsigned int) + DIR_ENTRY_NAME_SIZE)
+#define DIR_ENTRY_SIZE (sizeof(unsigned int) + DIR_ENTRY_NAME_SIZE)
 
-static unsigned int getBlockAddrSafe (Inode *inode, Disk *d, unsigned int blockIdx);
-static int dirReadEntry (Inode *root, Disk *d, unsigned int offset, unsigned int *inum, char *filename);
-static int dirWriteEntry (Inode *root, Disk *d, unsigned int offset, unsigned int inumber, const char *filename);
+static unsigned int getBlockAddrSafe(Inode *inode, Disk *d, unsigned int blockIdx);
+static int dirReadEntry(Inode *root, Disk *d, unsigned int offset, unsigned int *inum, char *filename);
+static int dirWriteEntry(Inode *root, Disk *d, unsigned int offset, unsigned int inumber, const char *filename);
 
-//Extrai e valida o nome do arquivo em path (apenas diretorio raiz).
-//Retorna 0 em sucesso ou -1 se invalido.
-static int extractRootFilename (const char *path, char *outName) {
-	if (!path) return -1;
-	if (path[0] == '/') path++;
-	if (path[0] == '\0') return -1;
-	if (strchr (path, '/') != NULL) return -1;
-	size_t len = strlen (path);
-	if (len == 0 || len > MAX_FILENAME_LENGTH) return -1;
-	memset (outName, 0, DIR_ENTRY_NAME_SIZE);
-	memcpy (outName, path, len);
+// Extrai e valida o nome do arquivo em path (apenas diretorio raiz).
+// Retorna 0 em sucesso ou -1 se invalido.
+static int extractRootFilename(const char *path, char *outName)
+{
+	if (!path)
+		return -1;
+	if (path[0] == '/')
+		path++;
+	if (path[0] == '\0')
+		return -1;
+	if (strchr(path, '/') != NULL)
+		return -1;
+	size_t len = strlen(path);
+	if (len == 0 || len > MAX_FILENAME_LENGTH)
+		return -1;
+	memset(outName, 0, DIR_ENTRY_NAME_SIZE);
+	memcpy(outName, path, len);
 	return 0;
 }
 
-//Procura um arquivo pelo nome no diretorio raiz (formato continuo de 260B).
-//Retorna o numero do i-node se encontrado, ou 0 caso contrario.
-static unsigned int findInRootDir (Inode *root, Disk *d, const char *name) {
-	unsigned int rootSize = inodeGetFileSize (root);
+// Procura um arquivo pelo nome no diretorio raiz (formato continuo de 260B).
+// Retorna o numero do i-node se encontrado, ou 0 caso contrario.
+static unsigned int findInRootDir(Inode *root, Disk *d, const char *name)
+{
+	unsigned int rootSize = inodeGetFileSize(root);
 	for (unsigned int offset = 0; offset + DIR_ENTRY_SIZE <= rootSize;
-	     offset += DIR_ENTRY_SIZE) {
+		 offset += DIR_ENTRY_SIZE)
+	{
 		unsigned int entryInum = 0;
 		char entryName[DIR_ENTRY_NAME_SIZE];
-		if (dirReadEntry (root, d, offset, &entryInum, entryName) < 0)
+		if (dirReadEntry(root, d, offset, &entryInum, entryName) < 0)
 			break;
-		if (entryInum != 0 && strcmp (entryName, name) == 0)
+		if (entryInum != 0 && strcmp(entryName, name) == 0)
 			return entryInum;
 	}
 	return 0;
 }
 
-//Adiciona uma entrada (name -> inum) no diretorio raiz, reaproveitando o
-//primeiro buraco (inumber == 0) ou anexando ao fim, rejeitando duplicatas.
-//Retorna 0 em sucesso ou -1 caso contrario.
-static int addToRootDir (Inode *root, Disk *d, const char *name, unsigned int inum) {
-	unsigned int fileSize = inodeGetFileSize (root);
+// Adiciona uma entrada (name -> inum) no diretorio raiz, reaproveitando o
+// primeiro buraco (inumber == 0) ou anexando ao fim, rejeitando duplicatas.
+// Retorna 0 em sucesso ou -1 caso contrario.
+static int addToRootDir(Inode *root, Disk *d, const char *name, unsigned int inum)
+{
+	unsigned int fileSize = inodeGetFileSize(root);
 	unsigned int targetOffset = fileSize;
 	int foundFree = 0;
 
 	for (unsigned int offset = 0; offset + DIR_ENTRY_SIZE <= fileSize;
-	     offset += DIR_ENTRY_SIZE) {
+		 offset += DIR_ENTRY_SIZE)
+	{
 		unsigned int foundInum = 0;
 		char foundName[DIR_ENTRY_NAME_SIZE];
-		if (dirReadEntry (root, d, offset, &foundInum, foundName) < 0)
+		if (dirReadEntry(root, d, offset, &foundInum, foundName) < 0)
 			return -1;
-		if (foundInum == 0) {
-			if (!foundFree) {
+		if (foundInum == 0)
+		{
+			if (!foundFree)
+			{
 				foundFree = 1;
 				targetOffset = offset;
 			}
-		} else if (strcmp (foundName, name) == 0) {
+		}
+		else if (strcmp(foundName, name) == 0)
+		{
 			return -1;
 		}
 	}
 
-	if (dirWriteEntry (root, d, targetOffset, inum, name) < 0)
+	if (dirWriteEntry(root, d, targetOffset, inum, name) < 0)
 		return -1;
 
-	if (!foundFree) {
-		inodeSetFileSize (root, fileSize + DIR_ENTRY_SIZE);
-		if (inodeSave (root) < 0)
+	if (!foundFree)
+	{
+		inodeSetFileSize(root, fileSize + DIR_ENTRY_SIZE);
+		if (inodeSave(root) < 0)
 			return -1;
 	}
 	return 0;
 }
 
-//Funcao para abertura de um arquivo, a partir do caminho especificado
-//em path, no disco montado especificado em d, no modo Read/Write,
-//criando o arquivo se nao existir. Retorna um descritor de arquivo,
-//em caso de sucesso. Retorna -1, caso contrario.
-int myFSOpen (Disk *d, const char *path) {
-	if (!d || d != mountedDisk || sb.blockSize == 0) return -1;
+// Funcao para abertura de um arquivo, a partir do caminho especificado
+// em path, no disco montado especificado em d, no modo Read/Write,
+// criando o arquivo se nao existir. Retorna um descritor de arquivo,
+// em caso de sucesso. Retorna -1, caso contrario.
+int myFSOpen(Disk *d, const char *path)
+{
+	if (!d || d != mountedDisk || sb.blockSize == 0)
+		return -1;
 
 	char name[DIR_ENTRY_NAME_SIZE];
-	if (extractRootFilename (path, name) < 0) return -1;
+	if (extractRootFilename(path, name) < 0)
+		return -1;
 
 	int freeIdx = -1;
-	for (int a = 0; a < MAX_FDS; a++) {
-		if (!fds[a].inUse) {
+	for (int a = 0; a < MAX_FDS; a++)
+	{
+		if (!fds[a].inUse)
+		{
 			freeIdx = a;
 			break;
 		}
 	}
-	if (freeIdx < 0) return -1;
+	if (freeIdx < 0)
+		return -1;
 
-	Inode *root = inodeLoad (MYFS_ROOT_INODE, d);
-	if (!root) return -1;
+	Inode *root = inodeLoad(MYFS_ROOT_INODE, d);
+	if (!root)
+		return -1;
 
-	unsigned int targetInum = findInRootDir (root, d, name);
+	unsigned int targetInum = findInRootDir(root, d, name);
 	Inode *fileInode = NULL;
 
-	if (targetInum != 0) {
-		fileInode = inodeLoad (targetInum, d);
-		if (!fileInode || inodeGetFileType (fileInode) != FILETYPE_REGULAR) {
-			if (fileInode) free (fileInode);
-			free (root);
+	if (targetInum != 0)
+	{
+		fileInode = inodeLoad(targetInum, d);
+		if (!fileInode || inodeGetFileType(fileInode) != FILETYPE_REGULAR)
+		{
+			if (fileInode)
+				free(fileInode);
+			free(root);
 			return -1;
 		}
-	} else {
-		targetInum = findFreeInode ();
-		if (targetInum == 0) {
-			free (root);
-			return -1;
-		}
-
-		unsigned int firstBlock = allocBlock ();
-		if (firstBlock == 0) {
-			free (root);
-			return -1;
-		}
-
-		fileInode = inodeCreate (targetInum, d);
-		if (!fileInode) {
-			freeBlock (firstBlock);
-			free (root);
+	}
+	else
+	{
+		targetInum = findFreeInode();
+		if (targetInum == 0)
+		{
+			free(root);
 			return -1;
 		}
 
-		inodeSetFileType (fileInode, FILETYPE_REGULAR);
-		inodeSetFileSize (fileInode, 0);
-		inodeSetOwner (fileInode, 0);
-		inodeSetGroupOwner (fileInode, 0);
-		inodeSetPermission (fileInode, 0644);
-		inodeSetRefCount (fileInode, 1);
-
-		if (inodeAddBlock (fileInode, firstBlock) < 0) {
-			inodeClear (fileInode);
-			free (fileInode);
-			freeBlock (firstBlock);
-			free (root);
+		unsigned int firstBlock = allocBlock();
+		if (firstBlock == 0)
+		{
+			free(root);
 			return -1;
 		}
 
-		if (addToRootDir (root, d, name, targetInum) < 0) {
-			inodeClear (fileInode);
-			free (fileInode);
-			freeBlock (firstBlock);
-			free (root);
+		fileInode = inodeCreate(targetInum, d);
+		if (!fileInode)
+		{
+			freeBlock(firstBlock);
+			free(root);
+			return -1;
+		}
+
+		inodeSetFileType(fileInode, FILETYPE_REGULAR);
+		inodeSetFileSize(fileInode, 0);
+		inodeSetOwner(fileInode, 0);
+		inodeSetGroupOwner(fileInode, 0);
+		inodeSetPermission(fileInode, 0644);
+		inodeSetRefCount(fileInode, 1);
+
+		if (inodeAddBlock(fileInode, firstBlock) < 0)
+		{
+			inodeClear(fileInode);
+			free(fileInode);
+			freeBlock(firstBlock);
+			free(root);
+			return -1;
+		}
+
+		if (addToRootDir(root, d, name, targetInum) < 0)
+		{
+			inodeClear(fileInode);
+			free(fileInode);
+			freeBlock(firstBlock);
+			free(root);
 			return -1;
 		}
 	}
 
-	free (root);
+	free(root);
 
 	fds[freeIdx].inUse = 1;
 	fds[freeIdx].disk = d;
@@ -850,14 +893,17 @@ int myFSWrite(int fd, const char *buf, unsigned int nbytes)
 	return (int)totalWritten;
 }
 
-//Funcao para fechar um arquivo, a partir de um descritor de arquivo
-//existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
-int myFSClose (int fd) {
-	int idx = validateFileFD (fd);
-	if (idx < 0) return -1;
+// Funcao para fechar um arquivo, a partir de um descritor de arquivo
+// existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
+int myFSClose(int fd)
+{
+	int idx = validateFileFD(fd);
+	if (idx < 0)
+		return -1;
 
-	if (fds[idx].inode != NULL) {
-		free (fds[idx].inode);
+	if (fds[idx].inode != NULL)
+	{
+		free(fds[idx].inode);
 		fds[idx].inode = NULL;
 	}
 	fds[idx].inUse = 0;
