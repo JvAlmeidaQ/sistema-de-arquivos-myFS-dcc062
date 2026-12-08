@@ -627,6 +627,49 @@ static unsigned int getBlockAddrSafe(Inode *inode, Disk *d, unsigned int blockId
 	return inodeGetBlockAddr(inode, blockIdx);
 }
 
+// Verifica se o proximo inodeAddBlock, num i-node que ja tem numBlocks
+// blocos, conseguira criar uma extensao sem sair da area de i-nodes.
+// O inodeAddBlock (inode.c) cria a extensao com inodeFindFreeInode, que
+// procura a partir do ultimo i-node da cadeia e NAO para no fim da area:
+// sem i-node livre la', ele pegaria um numero invalido no bitmap/dados.
+// Retorna 1 se pode adicionar o bloco ou 0 se deve ser tratado como cheio.
+static int extensionAvailable(Inode *inode, unsigned int numBlocks)
+{
+	unsigned int directBlocks = inodeNumBlockAddresses();
+	unsigned int inodeInts = DISK_SECTORDATASIZE / (inodeNumInodesPerSector() * sizeof(unsigned int));
+	unsigned int extBlocks = inodeInts - 2;
+
+	// So' precisa de extensao nova com 8, 8+14, 8+28... blocos
+	if (numBlocks < directBlocks || (numBlocks - directBlocks) % extBlocks != 0)
+		return 1;
+
+	// Ultimo i-node da cadeia: e' dele que a busca do inode.c parte
+	unsigned int last = inodeGetNumber(inode);
+	unsigned int nextNum = inodeGetNextNumber(inode);
+	while (nextNum != 0)
+	{
+		Inode *ext = inodeLoad(nextNum, mountedDisk);
+		if (!ext)
+			return 0;
+		last = nextNum;
+		nextNum = inodeGetNextNumber(ext);
+		free(ext);
+	}
+
+	// Existe i-node livre entre o ultimo da cadeia e o fim da area?
+	for (unsigned int n = last; n <= sb.numInodes; n++)
+	{
+		Inode *i = inodeLoad(n, mountedDisk);
+		if (!i)
+			return 0;
+		unsigned int first = inodeGetBlockAddr(i, 0);
+		free(i);
+		if (first == 0)
+			return 1;
+	}
+	return 0;
+}
+
 // Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
 // existente. Os dados devem ser lidos a partir da posicao atual do cursor
 // e copiados para buf. Terao tamanho maximo de nbytes. Ao fim, o cursor
@@ -742,6 +785,12 @@ int myFSWrite(int fd, const char *buf, unsigned int nbytes)
 
 		if (blockAddr == 0)
 		{
+			// Arquivo tem blockIdx blocos: confere se ha i-node para extensao
+			if (!extensionAvailable(inode, blockIdx))
+			{
+				failed = 1;
+				break;
+			}
 			blockAddr = allocBlock();
 			if (blockAddr == 0)
 			{
@@ -889,6 +938,12 @@ static int dirWriteEntry(Inode *root, Disk *d, unsigned int offset,
 		unsigned int blockAddr = getBlockAddrSafe(root, d, blockIdx);
 		if (blockAddr == 0)
 		{
+			// Raiz tem blockIdx blocos: confere se ha i-node para extensao
+			if (!extensionAvailable(root, blockIdx))
+			{
+				free(blockBuf);
+				return -1;
+			}
 			blockAddr = allocBlock();
 			if (blockAddr == 0)
 			{
@@ -1019,6 +1074,9 @@ int myFSReadDir(int fd, char *filename, unsigned int *inumber)
 		}
 	}
 
+	// Fim do diretorio: volta o cursor ao inicio, para que a proxima
+	// listagem no mesmo descritor mostre todas as entradas de novo
+	entry->cursor = 0;
 	free(root);
 	return 0;
 }
@@ -1043,6 +1101,17 @@ int myFSLink(int fd, const char *filename, unsigned int inumber)
 	Inode *target = inodeLoad(inumber, d);
 	if (!target)
 	{
+		free(root);
+		return -1;
+	}
+
+	// O i-node alvo precisa existir (ter bloco) e ser um arquivo regular;
+	// senao o link apontaria para uma ficha livre, que seria reaproveitada
+	// por outro arquivo
+	if (inodeGetBlockAddr(target, 0) == 0 ||
+		inodeGetFileType(target) != FILETYPE_REGULAR)
+	{
+		free(target);
 		free(root);
 		return -1;
 	}
@@ -1119,6 +1188,23 @@ int myFSUnlink(int fd, const char *filename)
 	{
 		free(root);
 		return -1;
+	}
+
+	// 0. Se este e' o ultimo nome do arquivo (o arquivo seria destruido),
+	// recusa enquanto ele estiver aberto: o descritor continuaria apontando
+	// para um i-node que pode ser reaproveitado por outro arquivo
+	if (inodeGetRefCount(target) <= 1)
+	{
+		for (int a = 0; a < MAX_FDS; a++)
+		{
+			if (fds[a].inUse && fds[a].disk == d &&
+				fds[a].type == FILETYPE_REGULAR && fds[a].inumber == targetInum)
+			{
+				free(target);
+				free(root);
+				return -1;
+			}
+		}
 	}
 
 	// 1. Remove a entrada do diretório raiz (zera inumber e nome)
