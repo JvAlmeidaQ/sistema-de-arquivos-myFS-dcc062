@@ -1,0 +1,19 @@
+flowchart LR
+    subgraph DISCO["DISCO VIRTUAL (Persistente)"]
+        S0["Setor 0: Superbloco"]
+        S1["Setor 1: Reservado"]
+        S2["Setores 2..N: Área de I-nodes<br/>(i-node 1 = Diretório Raiz)"]
+        SB["Setores Bitmap<br/>(1 bit por bloco)"]
+        SD["Setores de Dados<br/>(Blocos lógicos)"]
+    end
+
+    subgraph RAM["MEMÓRIA RAM (myfs.c - Variáveis Globais)"]
+        GSB["sb (SuperBlock)<br/>blockSize, numInodes, etc."]
+        GDISK["mountedDisk<br/>(qual disco está ativo)"]
+        GBM["bitmap[]<br/>(cópia do mapa de bits)"]
+        GFDS["fds[MAX_FDS]<br/>(arquivos e diretórios abertos)"]
+    end
+
+    S0 -->|"carregado no Mount"| GSB
+    SB <-->|"lido no Mount / salvo a cada alloc ou free"| GBM
+    SD <-->|"readBlock / writeBlock"| RAM

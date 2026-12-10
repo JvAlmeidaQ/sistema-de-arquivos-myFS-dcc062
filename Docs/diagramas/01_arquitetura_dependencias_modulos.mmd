@@ -1,0 +1,52 @@
+flowchart BT
+    %% Camada 0: Base (não depende de ninguém)
+    DISK["disk.c / disk.h<br/>(Disco virtual: lê e escreve setores de 512B)"]
+    UTIL["util.c / util.h<br/>(Serialização: uint ↔ 4 bytes)"]
+
+    %% Camada 1: Abstração de Ficha (I-node)
+    INODE["inode.c / inode.h<br/>(API de fichas: create, load, save, clear, extensões)"]
+    INODE --> DISK
+    INODE --> UTIL
+
+    %% Camada 2: Infraestrutura do myFS
+    INFRA["Infraestrutura (myfs.c)<br/>installMyFS, myFSFormat, myFSxMount, myFSIsIdle<br/>Superbloco, Bitmap, allocBlock/freeBlock, readBlock/writeBlock"]
+    INFRA --> DISK
+    INFRA --> UTIL
+    INFRA --> INODE
+
+    %% Camada 3: Operações sobre Arquivos e Diretório Raiz Interno
+    ROOT["Diretório Raiz Interno (i-node 1 em myfs.c)<br/>dirReadEntry, dirWriteEntry (entradas contínuas de 260B)<br/>extractRootFilename, findInRootDir, addToRootDir"]
+    OPEN["Gerência de Arquivos (myfs.c)<br/>myFSOpen, myFSClose, findFreeInode, fds[]"]
+    IO["Operações de I/O (myfs.c)<br/>myFSRead, myFSWrite, validateFileFD<br/>loadFDInode, getBlockAddrSafe, extensionAvailable"]
+
+    ROOT --> INFRA
+    ROOT --> IO
+    ROOT --> INODE
+    ROOT --> UTIL
+
+    OPEN --> INFRA
+    OPEN --> INODE
+    OPEN -->|"busca nome / registra arquivo novo"| ROOT
+
+    IO --> INFRA
+    IO --> INODE
+    IO -.->|"opera sobre fd aberto por"| OPEN
+
+    %% Camada 4: Interface Genérica e Simulador
+    VFS["vfs.c / vfs.h<br/>(FSInfo: 8 funções + opendir/readdir/link/unlink/closedir = NULL)"]
+    MAIN["main.c<br/>(Menu interativo D / F / I)"]
+
+    VFS --> INFRA
+    VFS --> OPEN
+    VFS --> IO
+    MAIN --> VFS
+    MAIN --> DISK
+
+    %% Estilos
+    classDef base fill:#e2e8f0,stroke:#475569,color:#0f172a
+    classDef pronto fill:#dcfce7,stroke:#15803d,color:#14532d
+    classDef topo fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a
+
+    class DISK,UTIL,INODE base
+    class INFRA,ROOT,OPEN,IO pronto
+    class VFS,MAIN topo

@@ -1,0 +1,41 @@
+sequenceDiagram
+    actor User as Simulador (main.c / VFS)
+    participant Infra as Infraestrutura<br/>(Format, Mount, IsIdle, Bitmap)
+    participant Open as Gerência de Arquivos<br/>(Open, Close, RootDir Interno)
+    participant IO as Operações de I/O<br/>(Read, Write, Extensões)
+    participant Disk as Disco + i-nodes<br/>(disk.c / inode.c)
+
+    Note over User,Disk: 1. Registro e Preparação do Disco
+    User->>Infra: installMyFS() → registra 8 funções (dir/link = NULL)
+    User->>Infra: myFSFormat(d, blockSize)
+    Infra->>Disk: Grava Superbloco (setor 0), inicializa i-nodes 2..N,<br/>zera Bitmap (bit 0 = 1) e cria Raiz (i-node 1 + bloco 0)
+    User->>Infra: myFSxMount(d, 1)
+    Infra->>Disk: Lê Superbloco (sb) e carrega Bitmap para RAM
+
+    Note over User,Disk: 2. Criação e Escrita (> 8 blocos / extensões)
+    User->>Open: myFSOpen(d, "/a.txt")
+    Open->>Disk: findInRootDir() no i-node 1 (via dirReadEntry) → não existe
+    Open->>Infra: findFreeInode() + allocBlock() (1º bloco obrigatório)
+    Open->>Disk: inodeCreate(refCount=1) + inodeAddBlock(firstBlock)
+    Open->>Disk: addToRootDir() via dirWriteEntry() (260B contínuos)
+    Open-->>User: Reserva slot em fds[] e devolve fd (índice + 1, cursor = 0)
+
+    User->>IO: myFSWrite(fd, buf, 10240)
+    IO->>Disk: loadFDInode() recarrega i-node atualizado do disco
+    loop Para cada bloco até completar nbytes
+        IO->>Infra: getBlockAddrSafe() → se 0, checa extensionAvailable() + allocBlock()
+        IO->>Disk: inodeAddBlock() (encadeia extensão após 8º bloco) + writeBlock()
+    end
+    IO->>Disk: Atualiza fileSize + inodeSave()
+
+    Note over User,Disk: 3. Fechamento, Desmontagem e Remontagem
+    User->>Open: myFSClose(fd) → free(inode) e zera slot em fds[]
+    User->>Infra: myFSxMount(d, 0) → valida myFSIsIdle() == 1,<br/>persiste Bitmap no disco e libera RAM
+
+    User->>Infra: myFSxMount(d, 1) (após reconexão)
+    User->>Open: myFSOpen(d, "/a.txt")
+    Open->>Disk: findInRootDir() encontra i-node → carrega e devolve fd
+    User->>IO: myFSRead(fd, buf, 10240)
+    IO->>Disk: getBlockAddrSafe() + readBlock() → devolve dados íntegros
+    User->>Open: myFSClose(fd)
+    User->>Infra: myFSxMount(d, 0)

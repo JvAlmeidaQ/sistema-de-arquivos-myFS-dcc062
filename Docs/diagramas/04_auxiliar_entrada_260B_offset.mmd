@@ -1,0 +1,15 @@
+flowchart TD
+    A(["Início: Ler ou Escrever 260 bytes a partir de 'offset'"]) --> B["faltam = 260 bytes<br/>pos = offset"]
+    B --> C{"faltam > 0?"}
+    C -- "Não" --> FIM(["Fim: os 260 bytes foram processados"])
+    C -- "Sim" --> D["Descobrir bloco lógico = pos / blockSize<br/>Descobrir deslocamento interno = pos % blockSize"]
+    D --> E["Calcular pedaço que cabe neste bloco:<br/>min(faltam, blockSize - deslocamento)"]
+    E --> F{"Bloco já existe<br/>no i-node 1?"}
+    F -- "Sim" --> G["Ler bloco inteiro do disco para um buffer"]
+    F -- "Não (só na escrita)" --> H0{"extensionAvailable(i-node 1, blockIdx)<br/>há i-node livre para extensão?"}
+    H0 -- "Não" --> ERR(["Retorna -1 (área de i-nodes cheia)"])
+    H0 -- "Sim" --> H["Pedir bloco novo (allocBlock),<br/>anexar ao i-node 1 e zerar buffer"]
+    G --> I["Se leitura: copiar pedaço do buffer para os 260B<br/>Se escrita: copiar pedaço dos 260B para o buffer e gravar bloco"]
+    H --> I
+    I --> J["pos += pedaço<br/>faltam -= pedaço"]
+    J --> C

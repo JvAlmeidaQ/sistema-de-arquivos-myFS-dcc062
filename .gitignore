@@ -11,3 +11,12 @@ main
 myfs
 simulador
 *.pdf
+!Docs/referencias/*.pdf
+
+# Virtual disks created by the simulator
+disco*
+disk[0-9]*
+*.bin
+*.dsk
+*.img
+*.raw
