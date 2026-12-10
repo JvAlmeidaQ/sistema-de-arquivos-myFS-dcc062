@@ -1,10 +1,10 @@
 /*
  *  myfs.c - Implementacao do sistema de arquivos MyFS
  *
- *  Autores: Gustavo Bersan Moreira Campos
- *           Murilo
- *           Theo
- *           Almeida
+ *  Autores: Gustavo Bersan Moreira Campos - 202435019
+ *           Murilo Lacerda Dutra - 202435023
+ *           Theo Carvalha de Faria - 202435037
+ *           João Vitor Almeida Queiroz - 202435007
  *  Projeto: Trabalho Pratico II - Sistemas Operacionais
  *  Organizacao: Universidade Federal de Juiz de Fora
  *  Departamento: Dep. Ciencia da Computacao
